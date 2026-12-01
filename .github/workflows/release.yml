@@ -1,0 +1,144 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Create Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write      # create the release
+      id-token: write      # sign build provenance (Sigstore)
+      attestations: write  # store the provenance attestation
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+
+      - name: Get version
+        id: get_version
+        run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+
+      - name: Build binaries
+        run: |
+          # Create dist directory
+          mkdir -p dist
+          
+          # Build for Linux AMD64
+          GOOS=linux GOARCH=amd64 go build -ldflags="-s -w -X github.com/MayR-Labs/cloak-go/cmd.Version=${{ steps.get_version.outputs.VERSION }}" -o dist/cloak-linux-amd64 .
+          
+          # Build for Linux ARM64
+          GOOS=linux GOARCH=arm64 go build -ldflags="-s -w -X github.com/MayR-Labs/cloak-go/cmd.Version=${{ steps.get_version.outputs.VERSION }}" -o dist/cloak-linux-arm64 .
+          
+          # Build for macOS AMD64
+          GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w -X github.com/MayR-Labs/cloak-go/cmd.Version=${{ steps.get_version.outputs.VERSION }}" -o dist/cloak-darwin-amd64 .
+          
+          # Build for macOS ARM64 (Apple Silicon)
+          GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w -X github.com/MayR-Labs/cloak-go/cmd.Version=${{ steps.get_version.outputs.VERSION }}" -o dist/cloak-darwin-arm64 .
+          
+          # Build for Windows AMD64
+          GOOS=windows GOARCH=amd64 go build -ldflags="-s -w -X github.com/MayR-Labs/cloak-go/cmd.Version=${{ steps.get_version.outputs.VERSION }}" -o dist/cloak-windows-amd64.exe .
+          
+          # Make binaries executable
+          chmod +x dist/cloak-*
+          
+          # List built files
+          ls -lh dist/
+
+      - name: Run tests
+        run: go test -race ./...
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: 'dist/cloak-*'
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum * > checksums.txt
+          cat checksums.txt
+
+      - name: Generate release notes
+        id: release_notes
+        run: |
+          cat > release_notes.md << 'EOF'
+          ## Cloak ${{ steps.get_version.outputs.VERSION }}
+          
+          ### Installation
+          
+          Download the appropriate binary for your platform below:
+          
+          #### Linux
+          ```bash
+          # AMD64
+          wget https://github.com/MayR-Labs/cloak-go/releases/download/${{ steps.get_version.outputs.VERSION }}/cloak-linux-amd64
+          chmod +x cloak-linux-amd64
+          sudo mv cloak-linux-amd64 /usr/local/bin/cloak
+          
+          # ARM64
+          wget https://github.com/MayR-Labs/cloak-go/releases/download/${{ steps.get_version.outputs.VERSION }}/cloak-linux-arm64
+          chmod +x cloak-linux-arm64
+          sudo mv cloak-linux-arm64 /usr/local/bin/cloak
+          ```
+          
+          #### macOS
+          ```bash
+          # Intel
+          wget https://github.com/MayR-Labs/cloak-go/releases/download/${{ steps.get_version.outputs.VERSION }}/cloak-darwin-amd64
+          chmod +x cloak-darwin-amd64
+          sudo mv cloak-darwin-amd64 /usr/local/bin/cloak
+          
+          # Apple Silicon (M1/M2/M3)
+          wget https://github.com/MayR-Labs/cloak-go/releases/download/${{ steps.get_version.outputs.VERSION }}/cloak-darwin-arm64
+          chmod +x cloak-darwin-arm64
+          sudo mv cloak-darwin-arm64 /usr/local/bin/cloak
+          ```
+          
+          #### Windows
+          Download `cloak-windows-amd64.exe` and add it to your PATH.
+          
+          Or use the [installation script](https://github.com/MayR-Labs/cloak-go#installation).
+          
+          ### Verify Installation
+          ```bash
+          cloak --version
+          ```
+          
+          ### What's Changed
+          See the [CHANGELOG](https://github.com/MayR-Labs/cloak-go/blob/main/CHANGELOG.md) for details.
+          
+          ### Verify your download
+          Check the SHA-256 against `checksums.txt`, or verify it was built by this repository's release workflow:
+          ```bash
+          gh attestation verify cloak-linux-amd64 --repo MayR-Labs/cloak-go
+          ```
+          EOF
+
+      - name: Create Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          files: |
+            dist/*
+          body_path: release_notes.md
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
