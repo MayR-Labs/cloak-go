@@ -6,8 +6,8 @@ This document explains what cloak protects, how, and where its limits are.
 
 | Threat | Protected? | How |
 | --- | --- | --- |
-| Plaintext secrets in `.env` files read by packages, AI agents, file-scanning malware, backups, cloud sync, screen shares | ✅ | `.env` holds `cloak://` references; values exist only encrypted in the vault |
-| Secrets committed to git | ✅ | References are safe to commit; `cloak scan` and the pre-commit hook catch plaintext |
+| Plaintext secrets in `.env` files read by packages, AI agents, file-scanning malware, backups, cloud sync, screen shares | ✅ | `.env` keeps only non-secret settings; secrets are declared in `.cloak.yaml` and exist only encrypted in the vault |
+| Secrets committed to git | ✅ | `.cloak.yaml` holds no values; `cloak scan` and the pre-commit hook catch plaintext |
 | Someone copying the vault file | ✅ | Every value is encrypted; keys are wrapped under each user's Argon2id-derived key |
 | Someone editing the vault file (swapping or copying values between rows, keys or projects) | ✅ detected | Each value's ciphertext is bound to project id, environment and key as AEAD associated data |
 | Someone adding themselves to `project_access` in the database | ✅ | Reading requires a wrapped copy of the project key, which only an existing member can create |
@@ -46,6 +46,12 @@ What makes it different from `ssh-agent`:
 On Windows and other platforms without these kernel APIs, the agent is disabled and every command prompts.
 
 If an AI agent runs commands inside your own interactive terminal (sharing its controlling terminal), it can use that terminal's unlock. Run such tools in a separate terminal, or use `cloak lock` before handing over.
+
+## Globals and linked values
+
+- **Globals** are a private store per user, encrypted under its own key wrapped only for that user. Other users on the machine can't read or reference them.
+- **Links** are stored like values: the target (project id, environment, key) is encrypted with the linking project's key and bound to the row. A row's link flag is part of the associated data, so turning a link into a plain value (or back) in the database fails to decrypt.
+- A link is resolved with the reader's own access. A teammate who can read project A but not project B gets an error for A's values linked to B, not B's value. Chains are limited to 8 links, and cycles are refused.
 
 ## Encrypted exports
 

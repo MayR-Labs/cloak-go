@@ -12,7 +12,7 @@ import (
 
 var (
 	// Version is set at build time with -ldflags "-X .../cmd.Version=vX.Y.Z"
-	Version = "0.1.0-dev"
+	Version = "0.2.0-dev"
 
 	// Global flags
 	nonInteractive bool
@@ -27,11 +27,14 @@ var rootCmd = &cobra.Command{
 	Long: `Cloak keeps your project's secrets in an encrypted local vault instead of
 plaintext .env files that packages, AI agents and snooping eyes can read.
 
-Your .env holds references, safe to commit:
+.cloak.yaml declares which secrets a project needs (safe to commit):
 
-  DATABASE_URL="cloak://DATABASE_URL"
+  secrets:
+    DATABASE_URL:
+    GITHUB_TOKEN: "@global/GITHUB_TOKEN"
 
-and cloak injects the real values at runtime:
+your .env keeps only non-secret settings, and cloak injects the real values
+at runtime:
 
   cloak run -- npm run dev
 

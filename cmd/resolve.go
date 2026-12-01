@@ -16,17 +16,36 @@ func findConfig() (*project.Config, error) {
 	return project.Find(".")
 }
 
-// resolver turns cloak:// references into values, loading each
-// project/environment from the vault at most once
+// errNotSet means a reference points at a key that has no value
+var errNotSet = errors.New("not set")
+
+// resolver turns references into values, loading each project/environment
+// from the vault at most once
 type resolver struct {
 	s      *vault.Session
 	ctx    *projectContext
 	reason string
 	cache  map[string]map[string]string
+	warned bool
 }
 
 func newResolver(s *vault.Session, ctx *projectContext, reason string) *resolver {
 	return &resolver{s: s, ctx: ctx, reason: reason, cache: map[string]map[string]string{}}
+}
+
+func (r *resolver) target(ref dotenv.Ref) (*vault.Project, string, error) {
+	if ref.Global {
+		g, err := r.s.Globals()
+		if err != nil {
+			return nil, "", err
+		}
+		return g, vault.GlobalEnv, nil
+	}
+	env := r.ctx.env
+	if ref.Env != "" {
+		env = ref.Env
+	}
+	return r.ctx.p, env, nil
 }
 
 func (r *resolver) load(p *vault.Project, env string) (map[string]string, error) {
@@ -43,16 +62,13 @@ func (r *resolver) load(p *vault.Project, env string) (map[string]string, error)
 }
 
 func (r *resolver) resolve(ref dotenv.Ref) (string, error) {
-	p := r.ctx.p
-	if ref.Project != "" {
-		var err error
-		if p, err = r.s.Project(ref.Project); err != nil {
-			return "", fmt.Errorf("%s: %w", ref, err)
-		}
+	if ref.LegacyEnv && !r.warned {
+		warn("cloak://KEY?env=name is deprecated; use cloak://@env:name/KEY")
+		r.warned = true
 	}
-	env := r.ctx.env
-	if ref.Env != "" {
-		env = ref.Env
+	p, env, err := r.target(ref)
+	if err != nil {
+		return "", err
 	}
 	vals, err := r.load(p, env)
 	if err != nil {
@@ -60,9 +76,22 @@ func (r *resolver) resolve(ref dotenv.Ref) (string, error) {
 	}
 	v, ok := vals[ref.Key]
 	if !ok {
-		return "", fmt.Errorf("%s is not set in %s/%s (`cloak set %s`)", ref, p.Slug, env, ref.Key)
+		where := p.Slug + "/" + env
+		if p.Global {
+			where = "your globals"
+		}
+		return "", fmt.Errorf("%s is %w in %s", ref.Key, errNotSet, where)
 	}
 	return v, nil
+}
+
+// exists checks a reference (following links) without decrypting values
+func (r *resolver) exists(ref dotenv.Ref) (bool, error) {
+	p, env, err := r.target(ref)
+	if err != nil {
+		return false, err
+	}
+	return r.s.Exists(p, env, ref.Key)
 }
 
 // resolveText replaces every cloak:// reference in text
@@ -76,7 +105,7 @@ func (r *resolver) resolveText(text string) (string, error) {
 		}
 		v, err := r.resolve(ref)
 		if err != nil {
-			errs = append(errs, err)
+			errs = append(errs, fmt.Errorf("%s: %w", m, err))
 			return m
 		}
 		return v
@@ -84,54 +113,78 @@ func (r *resolver) resolveText(text string) (string, error) {
 	return out, errors.Join(errs...)
 }
 
-// buildEnv returns what `cloak run` injects and `cloak export` writes:
-// every value in the project's current environment, plus cloak:// references
-// found in the project's env files (which may point at other projects,
-// environments or rename keys). Plain values in env files are left to the
-// app's own .env loader.
-func buildEnv(r *resolver, only []string) (map[string]string, error) {
+// buildEnv returns what `cloak run` injects and `cloak export` writes: the
+// secrets declared in .cloak.yaml, resolved for the current environment.
+// With all, every value in the current environment is returned instead.
+func buildEnv(r *resolver, only []string, all bool) (map[string]string, error) {
 	out := map[string]string{}
-	vals, err := r.load(r.ctx.p, r.ctx.env)
-	if err != nil {
-		return nil, err
-	}
-	for k, v := range vals {
-		out[k] = v
-	}
-	var errs []error
-	if r.ctx.cfg != nil {
-		for _, file := range r.ctx.cfg.Files() {
-			data, err := os.ReadFile(file)
-			if errors.Is(err, os.ErrNotExist) {
+	if all {
+		vals, err := r.load(r.ctx.p, r.ctx.env)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range vals {
+			out[k] = v
+		}
+	} else {
+		cfg := r.ctx.cfg
+		if cfg == nil {
+			return nil, fmt.Errorf("no %s for %s here, so no declared secrets; run this in the project directory (or pass --all where supported)",
+				project.FileName, r.ctx.p.Name)
+		}
+		if cfg.Secrets == nil {
+			if files := legacyRefFiles(cfg); len(files) > 0 {
+				return nil, fmt.Errorf("%s still uses v0.1 cloak:// references; run `cloak migrate` to declare them in %s",
+					strings.Join(files, ", "), project.FileName)
+			}
+			return nil, fmt.Errorf("%s declares no secrets; add them with `cloak import .env`, `cloak declare KEY` or `cloak migrate`", project.FileName)
+		}
+		if files := legacyRefFiles(cfg); len(files) > 0 {
+			warn("%s still contain cloak:// references, which are no longer read; run `cloak migrate`", strings.Join(files, ", "))
+		}
+		want := map[string]bool{}
+		for _, k := range only {
+			want[k] = true
+		}
+		var missing []string
+		var errs []error
+		for _, sec := range cfg.Secrets {
+			if len(want) > 0 && !want[sec.Name] {
 				continue
 			}
+			ref, err := sec.Ref()
 			if err != nil {
-				return nil, err
+				errs = append(errs, fmt.Errorf("%s: %w", sec.Name, err))
+				continue
 			}
-			f, err := dotenv.Parse(string(data))
-			if err != nil {
-				return nil, fmt.Errorf("%s: %w", file, err)
-			}
-			for _, e := range f.Entries() {
-				if !dotenv.IsRef(e.Value) {
-					continue
+			v, err := r.resolve(ref)
+			switch {
+			case err == nil:
+				out[sec.Name] = v
+			case errors.Is(err, errNotSet) && sec.Optional:
+			case errors.Is(err, errNotSet):
+				label := sec.Name
+				if sec.From != "" {
+					label += " (from " + sec.From + ")"
 				}
-				ref, err := dotenv.ParseRef(e.Value)
-				if err != nil {
-					errs = append(errs, fmt.Errorf("%s: %s: %w", file, e.Key, err))
-					continue
-				}
-				v, err := r.resolve(ref)
-				if err != nil {
-					errs = append(errs, fmt.Errorf("%s: %s: %w", file, e.Key, err))
-					continue
-				}
-				out[e.Key] = v
+				missing = append(missing, label)
+			default:
+				errs = append(errs, fmt.Errorf("%s: %w", sec.Name, err))
 			}
 		}
-	}
-	if err := errors.Join(errs...); err != nil {
-		return nil, err
+		if len(missing) > 0 {
+			errs = append(errs, fmt.Errorf("missing required secrets in %s/%s: %s\n   set them with `cloak set KEY`, or mark them optional in %s (`cloak check` for details)",
+				r.ctx.p.Slug, r.ctx.env, strings.Join(missing, ", "), project.FileName))
+		}
+		if err := errors.Join(errs...); err != nil {
+			return nil, err
+		}
+		for k := range want {
+			if _, declared := cfg.Secrets.Get(k); !declared {
+				return nil, fmt.Errorf("%s is not declared in %s", k, project.FileName)
+			}
+		}
+		return out, nil
 	}
 	if len(only) > 0 {
 		filtered := map[string]string{}
@@ -150,6 +203,40 @@ func buildEnv(r *resolver, only []string) (map[string]string, error) {
 		out = filtered
 	}
 	return out, nil
+}
+
+// legacyRefFiles lists env files that still hold v0.1 cloak:// values
+func legacyRefFiles(cfg *project.Config) []string {
+	var files []string
+	for _, file := range cfg.Files() {
+		f, err := readEnvFile(file)
+		if err != nil || f == nil {
+			continue
+		}
+		for _, e := range f.Entries() {
+			if dotenv.IsRef(e.Value) {
+				files = append(files, relPath(cfg, file))
+				break
+			}
+		}
+	}
+	return files
+}
+
+// readEnvFile parses an env file; a missing file returns nil, nil
+func readEnvFile(path string) (*dotenv.File, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	f, err := dotenv.Parse(string(data))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return f, nil
 }
 
 func sortedKeys(m map[string]string) []string {

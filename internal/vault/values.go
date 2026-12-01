@@ -41,17 +41,69 @@ func valueAD(projectID, env, key string) []byte {
 	return []byte("cloak:value:v1\x00" + projectID + "\x00" + env + "\x00" + key)
 }
 
+// rowAD is valueAD, extended for links so flipping a row's is_link flag
+// also fails to decrypt
+func rowAD(projectID, env, key string, link bool) []byte {
+	ad := valueAD(projectID, env, key)
+	if link {
+		ad = append(ad, "\x00link"...)
+	}
+	return ad
+}
+
+// Link points a value at another value, possibly in another project or in
+// the user's globals. Reading the linked value always reads the target, so
+// changing the target changes it everywhere.
+type Link struct {
+	ProjectID string
+	Env       string
+	Key       string
+
+	// Filled in for display when the target is accessible
+	ProjectName string
+	Global      bool
+}
+
+func (l Link) encode() []byte {
+	return []byte(l.ProjectID + "\x00" + l.Env + "\x00" + l.Key)
+}
+
+func decodeLink(b []byte) (Link, error) {
+	parts := strings.Split(string(b), "\x00")
+	if len(parts) != 3 {
+		return Link{}, errors.New("corrupt link")
+	}
+	return Link{ProjectID: parts[0], Env: parts[1], Key: parts[2]}, nil
+}
+
+// String renders the link target, e.g. "globals/GITHUB_TOKEN" or "api/dev/DB_URL"
+func (l Link) String() string {
+	switch {
+	case l.Global:
+		return "globals/" + l.Key
+	case l.ProjectName != "":
+		return l.ProjectName + "/" + l.Env + "/" + l.Key
+	default:
+		return l.ProjectID + "/" + l.Env + "/" + l.Key
+	}
+}
+
+// maxLinkDepth stops link chains (and cycles) from going on forever
+const maxLinkDepth = 8
+
 // KeyInfo describes a stored value without revealing it
 type KeyInfo struct {
 	Key       string
 	UpdatedAt time.Time
 	UpdatedBy string
+	Link      *Link // non-nil for linked values
 }
 
 // HistoryEntry is one change to a value
 type HistoryEntry struct {
 	Action    string // set | unset
-	Value     string // empty for unset
+	Value     string // empty for unset and links
+	Link      *Link
 	ChangedAt time.Time
 	ChangedBy string
 }
@@ -103,14 +155,59 @@ func (s *Session) ensureEnv(tx *sql.Tx, p *Project, env string) (string, error) 
 
 // SetValues stores several values in one transaction (editors and owners)
 func (s *Session) SetValues(p *Project, env string, values map[string]string, auditAction string) error {
+	rows := map[string]row{}
+	for k, v := range values {
+		rows[k] = row{plaintext: []byte(v)}
+	}
+	if auditAction == "" {
+		auditAction = "set"
+	}
+	return s.writeRows(p, env, rows, auditAction)
+}
+
+// SetLink makes key a link to another value (editors and owners)
+func (s *Session) SetLink(p *Project, env, key string, target Link) error {
+	if target.ProjectID == p.ID && target.Env == env && target.Key == key {
+		return errors.New("a value can't link to itself")
+	}
+	tp, err := s.ProjectByID(target.ProjectID)
+	if err != nil {
+		return err
+	}
+	// Resolve now so broken targets and cycles are caught when linking
+	if _, err := s.valuesDepth(tp, target.Env, []string{target.Key}, 1, map[string]bool{p.ID + "\x00" + env + "\x00" + key: true}); err != nil {
+		return err
+	}
+	if exists, err := s.hasKey(tp, target.Env, target.Key); err != nil {
+		return err
+	} else if !exists {
+		return fmt.Errorf("%s is not set in %s/%s", target.Key, tp.Name, target.Env)
+	}
+	target.ProjectName, target.Global = tp.Name, tp.Global
+	if err := s.writeRows(p, env, map[string]row{key: {plaintext: target.encode(), link: true}}, "link"); err != nil {
+		return err
+	}
+	s.audit("link", p.ID, env, key, "→ "+target.String())
+	return nil
+}
+
+type row struct {
+	plaintext []byte
+	link      bool
+}
+
+func (s *Session) writeRows(p *Project, env string, rows map[string]row, auditAction string) error {
 	if !p.Role.CanWrite() {
 		return fmt.Errorf("%w: you are a %s of %s; editors and owners can change values", ErrForbidden, p.Role, p.Name)
 	}
-	for k := range values {
+	keys := make([]string, 0, len(rows))
+	for k := range rows {
 		if err := ValidateKey(k); err != nil {
 			return err
 		}
+		keys = append(keys, k)
 	}
+	sort.Strings(keys)
 	dek, err := s.dek(p)
 	if err != nil {
 		return err
@@ -127,29 +224,29 @@ func (s *Session) SetValues(p *Project, env string, values map[string]string, au
 		return err
 	}
 	now := store.Now()
-	keys := sortedKeys(values)
 	for _, k := range keys {
-		ct, err := crypto.Seal(dek, []byte(values[k]), valueAD(p.ID, env, k))
+		r := rows[k]
+		ct, err := crypto.Seal(dek, r.plaintext, rowAD(p.ID, env, k, r.link))
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`INSERT INTO env_values (id, environment_id, key, ciphertext, key_version, updated_by, created_at, updated_at)
-			VALUES (?,?,?,?,?,?,?,?)
-			ON CONFLICT (environment_id, key) DO UPDATE SET ciphertext = excluded.ciphertext,
+		if _, err := tx.Exec(`INSERT INTO env_values (id, environment_id, key, ciphertext, key_version, updated_by, created_at, updated_at, is_link)
+			VALUES (?,?,?,?,?,?,?,?,?)
+			ON CONFLICT (environment_id, key) DO UPDATE SET ciphertext = excluded.ciphertext, is_link = excluded.is_link,
 			key_version = excluded.key_version, updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
-			ulid.New(), envID, k, ct, p.KeyVersion, s.Username, now, now); err != nil {
+			ulid.New(), envID, k, ct, p.KeyVersion, s.Username, now, now, r.link); err != nil {
 			return fmt.Errorf("failed to store %s: %w", k, err)
 		}
-		if _, err := tx.Exec(`INSERT INTO env_value_history (id, environment_id, key, action, ciphertext, key_version, changed_by, changed_at)
-			VALUES (?,?,?,'set',?,?,?,?)`, ulid.New(), envID, k, ct, p.KeyVersion, s.Username, now); err != nil {
+		if _, err := tx.Exec(`INSERT INTO env_value_history (id, environment_id, key, action, ciphertext, key_version, changed_by, changed_at, is_link)
+			VALUES (?,?,?,'set',?,?,?,?,?)`, ulid.New(), envID, k, ct, p.KeyVersion, s.Username, now, r.link); err != nil {
 			return err
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	if auditAction == "" {
-		auditAction = "set"
+	if auditAction == "link" {
+		return nil // SetLink writes a more useful entry
 	}
 	if len(keys) == 1 {
 		s.audit(auditAction, p.ID, env, keys[0], "")
@@ -196,25 +293,76 @@ func (s *Session) Unset(p *Project, env, key string) error {
 	return nil
 }
 
-// Keys lists the keys in an environment without decrypting anything
+// Keys lists the keys in an environment. Values are never decrypted; link
+// targets are, so they can be shown.
 func (s *Session) Keys(p *Project, env string) ([]KeyInfo, error) {
-	rows, err := s.v.st.DB.Query(`SELECT v.key, v.updated_at, COALESCE(v.updated_by, '') FROM env_values v
+	rows, err := s.v.st.DB.Query(`SELECT v.key, v.updated_at, COALESCE(v.updated_by, ''), v.is_link, v.ciphertext FROM env_values v
 		JOIN environments e ON e.id = v.environment_id WHERE e.project_id = ? AND e.name = ? ORDER BY v.key`, p.ID, env)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []KeyInfo
+	type item struct {
+		info KeyInfo
+		link bool
+		ct   []byte
+	}
+	var items []item
 	for rows.Next() {
-		var k KeyInfo
+		var it item
 		var at string
-		if err := rows.Scan(&k.Key, &at, &k.UpdatedBy); err != nil {
+		if err := rows.Scan(&it.info.Key, &at, &it.info.UpdatedBy, &it.link, &it.ct); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		k.UpdatedAt = store.ParseTime(at)
-		out = append(out, k)
+		it.info.UpdatedAt = store.ParseTime(at)
+		items = append(items, it)
 	}
-	return out, rows.Err()
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	var dek []byte
+	defer func() { crypto.Zero(dek) }()
+	out := make([]KeyInfo, 0, len(items))
+	for _, it := range items {
+		if it.link {
+			if dek == nil {
+				if dek, err = s.dek(p); err != nil {
+					return nil, err
+				}
+			}
+			l, err := s.openLink(dek, p, env, it.info.Key, it.ct)
+			if err != nil {
+				return nil, err
+			}
+			it.info.Link = &l
+		}
+		out = append(out, it.info)
+	}
+	return out, nil
+}
+
+func (s *Session) openLink(dek []byte, p *Project, env, key string, ct []byte) (Link, error) {
+	pt, err := crypto.Open(dek, ct, rowAD(p.ID, env, key, true))
+	if err != nil {
+		return Link{}, fmt.Errorf("link %s/%s failed its integrity check (the vault file was modified?): %w", env, key, err)
+	}
+	l, err := decodeLink(pt)
+	if err != nil {
+		return Link{}, err
+	}
+	if tp, err := s.ProjectByID(l.ProjectID); err == nil {
+		l.ProjectName, l.Global = tp.Name, tp.Global
+	}
+	return l, nil
+}
+
+func (s *Session) hasKey(p *Project, env, key string) (bool, error) {
+	var n int
+	err := s.v.st.DB.QueryRow(`SELECT COUNT(*) FROM env_values v JOIN environments e ON e.id = v.environment_id
+		WHERE e.project_id = ? AND e.name = ? AND v.key = ?`, p.ID, env, key).Scan(&n)
+	return n > 0, err
 }
 
 // GetValue decrypts one value. reason is recorded in the audit log.
@@ -247,38 +395,87 @@ func (s *Session) Values(p *Project, env string, keys []string, reason string) (
 }
 
 func (s *Session) values(p *Project, env string, only []string) (map[string]string, error) {
+	return s.valuesDepth(p, env, only, 0, map[string]bool{})
+}
+
+// valuesDepth decrypts values, following links. seen holds the link chain
+// so far, to report cycles.
+func (s *Session) valuesDepth(p *Project, env string, only []string, depth int, seen map[string]bool) (map[string]string, error) {
+	if depth > maxLinkDepth {
+		return nil, errors.New("too many nested links")
+	}
 	dek, err := s.dek(p)
 	if err != nil {
 		return nil, err
 	}
 	defer crypto.Zero(dek)
-	rows, err := s.v.st.DB.Query(`SELECT v.key, v.ciphertext FROM env_values v
+	rows, err := s.v.st.DB.Query(`SELECT v.key, v.ciphertext, v.is_link FROM env_values v
 		JOIN environments e ON e.id = v.environment_id WHERE e.project_id = ? AND e.name = ?`, p.ID, env)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	want := map[string]bool{}
 	for _, k := range only {
 		want[k] = true
 	}
-	out := map[string]string{}
+	type item struct {
+		key  string
+		ct   []byte
+		link bool
+	}
+	var items []item
 	for rows.Next() {
-		var k string
-		var ct []byte
-		if err := rows.Scan(&k, &ct); err != nil {
+		var it item
+		if err := rows.Scan(&it.key, &it.ct, &it.link); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		if len(want) > 0 && !want[k] {
+		if len(want) == 0 || want[it.key] {
+			items = append(items, it)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := map[string]string{}
+	for _, it := range items {
+		if !it.link {
+			pt, err := crypto.Open(dek, it.ct, rowAD(p.ID, env, it.key, false))
+			if err != nil {
+				return nil, fmt.Errorf("value %s/%s failed its integrity check (the vault file was modified?): %w", env, it.key, err)
+			}
+			out[it.key] = string(pt)
 			continue
 		}
-		pt, err := crypto.Open(dek, ct, valueAD(p.ID, env, k))
+		l, err := s.openLink(dek, p, env, it.key, it.ct)
 		if err != nil {
-			return nil, fmt.Errorf("value %s/%s failed its integrity check (the vault file was modified?): %w", env, k, err)
+			return nil, err
 		}
-		out[k] = string(pt)
+		id := l.ProjectID + "\x00" + l.Env + "\x00" + l.Key
+		if seen[id] {
+			return nil, fmt.Errorf("%s/%s links in a circle back to %s", env, it.key, l)
+		}
+		tp, err := s.ProjectByID(l.ProjectID)
+		if err != nil {
+			return nil, fmt.Errorf("%s/%s is linked to %s: %w", env, it.key, l, err)
+		}
+		next := map[string]bool{id: true}
+		for k := range seen {
+			next[k] = true
+		}
+		vals, err := s.valuesDepth(tp, l.Env, []string{l.Key}, depth+1, next)
+		if err != nil {
+			return nil, err
+		}
+		v, ok := vals[l.Key]
+		if !ok {
+			return nil, fmt.Errorf("%s/%s is linked to %s, which is no longer set", env, it.key, l)
+		}
+		out[it.key] = v
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // History returns every change to a key, newest first, with values decrypted
@@ -288,7 +485,7 @@ func (s *Session) History(p *Project, env, key string) ([]HistoryEntry, error) {
 		return nil, err
 	}
 	defer crypto.Zero(dek)
-	rows, err := s.v.st.DB.Query(`SELECT h.action, h.ciphertext, h.changed_at, COALESCE(h.changed_by, '') FROM env_value_history h
+	rows, err := s.v.st.DB.Query(`SELECT h.action, h.ciphertext, h.is_link, h.changed_at, COALESCE(h.changed_by, '') FROM env_value_history h
 		JOIN environments e ON e.id = h.environment_id WHERE e.project_id = ? AND e.name = ? AND h.key = ?
 		ORDER BY h.changed_at DESC, h.id DESC`, p.ID, env, key)
 	if err != nil {
@@ -300,15 +497,27 @@ func (s *Session) History(p *Project, env, key string) ([]HistoryEntry, error) {
 		var h HistoryEntry
 		var ct []byte
 		var at string
-		if err := rows.Scan(&h.Action, &ct, &at, &h.ChangedBy); err != nil {
+		var link bool
+		if err := rows.Scan(&h.Action, &ct, &link, &at, &h.ChangedBy); err != nil {
 			return nil, err
 		}
 		if ct != nil {
-			pt, err := crypto.Open(dek, ct, valueAD(p.ID, env, key))
+			pt, err := crypto.Open(dek, ct, rowAD(p.ID, env, key, link))
 			if err != nil {
 				return nil, fmt.Errorf("history entry failed its integrity check: %w", err)
 			}
-			h.Value = string(pt)
+			if link {
+				l, err := decodeLink(pt)
+				if err != nil {
+					return nil, err
+				}
+				if tp, err := s.ProjectByID(l.ProjectID); err == nil {
+					l.ProjectName, l.Global = tp.Name, tp.Global
+				}
+				h.Link = &l
+			} else {
+				h.Value = string(pt)
+			}
 		}
 		h.ChangedAt = store.ParseTime(at)
 		out = append(out, h)
@@ -327,4 +536,44 @@ func sortedKeys(m map[string]string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// Exists reports whether key has a value, following links (without
+// decrypting values). A broken link returns an error describing it.
+func (s *Session) Exists(p *Project, env, key string) (bool, error) {
+	return s.existsDepth(p, env, key, 0)
+}
+
+func (s *Session) existsDepth(p *Project, env, key string, depth int) (bool, error) {
+	if depth > maxLinkDepth {
+		return false, errors.New("too many nested links")
+	}
+	var ct []byte
+	var link bool
+	err := s.v.st.DB.QueryRow(`SELECT v.ciphertext, v.is_link FROM env_values v JOIN environments e ON e.id = v.environment_id
+		WHERE e.project_id = ? AND e.name = ? AND v.key = ?`, p.ID, env, key).Scan(&ct, &link)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil || !link {
+		return err == nil, err
+	}
+	dek, err := s.dek(p)
+	if err != nil {
+		return false, err
+	}
+	defer crypto.Zero(dek)
+	l, err := s.openLink(dek, p, env, key, ct)
+	if err != nil {
+		return false, err
+	}
+	tp, err := s.ProjectByID(l.ProjectID)
+	if err != nil {
+		return false, fmt.Errorf("linked to %s: %w", l, err)
+	}
+	ok, err := s.existsDepth(tp, l.Env, l.Key, depth+1)
+	if err == nil && !ok {
+		return false, fmt.Errorf("linked to %s, which is no longer set", l)
+	}
+	return ok, err
 }

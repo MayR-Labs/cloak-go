@@ -320,13 +320,20 @@ func (s *Session) RemoveUser(username string) error {
 	}
 	var sole string
 	err = s.v.st.DB.QueryRow(`SELECT p.name FROM projects p JOIN project_access a ON a.project_id = p.id
-		WHERE a.user_id = ? AND a.role = 'owner'
+		WHERE a.user_id = ? AND a.role = 'owner' AND p.kind = 'project'
 		AND (SELECT COUNT(*) FROM project_access b WHERE b.project_id = p.id AND b.role = 'owner') = 1 LIMIT 1`, r.ID).Scan(&sole)
 	if err == nil {
 		return fmt.Errorf("%s is the only owner of project %q; grant another owner first", r.Username, sole)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
+	}
+	// projects.created_by must keep pointing at an existing user
+	if _, err := s.v.st.DB.Exec("UPDATE projects SET created_by = ? WHERE kind = 'project' AND created_by = ?", s.ID, r.ID); err != nil {
+		return err
+	}
+	if _, err := s.v.st.DB.Exec("DELETE FROM projects WHERE kind = 'global' AND created_by = ?", r.ID); err != nil {
+		return fmt.Errorf("failed to remove the user's globals: %w", err)
 	}
 	if _, err := s.v.st.DB.Exec("DELETE FROM users WHERE id = ?", r.ID); err != nil {
 		return fmt.Errorf("failed to remove user: %w", err)

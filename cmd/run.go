@@ -23,20 +23,21 @@ var (
 var runCmd = &cobra.Command{
 	Use:   "run [flags] -- <command> [args...]",
 	Short: "Run a command with the project's secrets in its environment",
-	Long: `Decrypts the current environment's values (plus any cloak:// references in
-the project's env files) and runs the command with them as environment
-variables. No .env file with real values is written.
+	Long: `Resolves the secrets declared in .cloak.yaml for the current environment
+and runs the command with them as environment variables. Only declared keys
+are injected; a missing required key stops the command before it starts.
+No .env file with real values is written.
 
-Environment variables injected by cloak take precedence over values from .env
-files in dotenv-style loaders (dotenv, Next.js, Vite, Rails), so .env can keep
-cloak:// references.`,
+Your .env keeps its non-secret settings. Dotenv-style loaders (dotenv,
+Next.js, Vite, Rails) don't override variables that are already set, so the
+injected secrets win.`,
 	Example: `  cloak run -- npm run dev
   cloak run -e staging -- ./deploy.sh
   cloak run --mask -- npm test           # mask secret values in output
   cloak run --only DATABASE_URL -- npx prisma migrate dev`,
 	Args: cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		env, label, err := collectEnv("run: "+strings.Join(args, " "), runOnly)
+		env, label, err := collectEnv("run: "+strings.Join(args, " "), runOnly, false)
 		if err != nil {
 			return err
 		}
@@ -48,7 +49,7 @@ cloak:// references.`,
 }
 
 // collectEnv unlocks, resolves values and wipes the session before returning
-func collectEnv(reason string, only []string) (map[string]string, string, error) {
+func collectEnv(reason string, only []string, all bool) (map[string]string, string, error) {
 	s, done, err := openSession()
 	if err != nil {
 		return nil, "", err
@@ -58,7 +59,7 @@ func collectEnv(reason string, only []string) (map[string]string, string, error)
 	if err != nil {
 		return nil, "", err
 	}
-	env, err := buildEnv(newResolver(s, ctx, reason), only)
+	env, err := buildEnv(newResolver(s, ctx, reason), only, all)
 	if err != nil {
 		return nil, "", err
 	}

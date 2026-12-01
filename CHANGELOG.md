@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.2.0 (unreleased)
+
+### Changed
+- **Secrets are declared in `.cloak.yaml`** (a `secrets:` map) instead of `cloak://` lines in `.env`. `.env` keeps its non-secret settings, and a sorted `# Cloak Managed Secrets` comment at its top lists what cloak manages.
+- **`cloak run` injects only declared secrets** and refuses to start when a required one is missing. `export` and `export-secure` also use declared secrets; `--all` exports every value.
+- **`cloak import`** asks whether to import everything or pick keys (`--all`, `--keys`, `--detect` skip the question). Imported lines are removed from the file and the keys are declared.
+- Sources are `KEY`, `@global/KEY` or `@env:name/KEY`. References to other projects (`cloak://@project/KEY`) are no longer supported, so a project never depends on another existing; use linked values instead. In templates, `cloak://KEY?env=name` still works but is deprecated.
+- `cloak set` declares new keys; `cloak unset` undeclares a key once no environment has it (`--no-declare` skips both).
+
+### Added
+- **Globals**: per-user values every project can use. Manage them with `cloak globals` or in `cloak manage` (🌐 Globals), and use them as `@global/KEY`.
+- **Linked values**: enter `@@` as a value in `cloak manage` to link it to a value in another project, environment or your globals. Changing the source changes it everywhere.
+- `cloak manage` asks whether to use the global value or a custom one when you add a key that exists as a global. Keys added there are declared in `.cloak.yaml`.
+- Optional secrets: `KEY: { optional: true }`, or `{ from: "@global/KEY", optional: true }`.
+- `cloak check [--fix]`: declared secrets that are set/missing, undeclared vault values, stale managed comments.
+- `cloak declare` / `cloak undeclare` (no password needed).
+- `cloak migrate`: upgrades v0.1 projects (references to other projects become linked values).
+- `.cloak.yaml` edits keep comments and unknown keys.
+
+### Fixed
+- `cloak user remove` failed for users who had created a project.
+
+### Upgrading
+Run `cloak migrate` in each v0.1 project. Until then, `cloak run` stops with a message pointing to it.
+
 ## v0.1.0 (unreleased)
 
 First release.

@@ -109,6 +109,12 @@ CREATE TABLE audit_log (
 );
 CREATE INDEX idx_audit_at ON audit_log (at);
 `,
+	// v0.2: per-user global values and linked values
+	`
+ALTER TABLE projects ADD COLUMN kind TEXT NOT NULL DEFAULT 'project';
+ALTER TABLE env_values ADD COLUMN is_link INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE env_value_history ADD COLUMN is_link INTEGER NOT NULL DEFAULT 0;
+`,
 }
 
 // Open opens (creating if needed) the database at path with 0600 permissions

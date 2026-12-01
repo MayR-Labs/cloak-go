@@ -1,9 +1,11 @@
 // Package project reads and writes .cloak.yaml, the committed file that ties
 // a directory to a vault project by ULID (never by name or path, so projects
-// with the same name, moved folders, clones and worktrees all just work).
+// with the same name, moved folders, clones and worktrees all just work) and
+// declares which secrets the project needs.
 package project
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -26,6 +28,8 @@ type Config struct {
 	Name       string   `yaml:"name"`
 	DefaultEnv string   `yaml:"default_env,omitempty"`
 	EnvFiles   []string `yaml:"env_files,omitempty"`
+	// Secrets is nil when the file has no secrets section (a v0.1 project)
+	Secrets Secrets `yaml:"secrets,omitempty"`
 
 	// Dir is the directory holding the file (not serialised)
 	Dir string `yaml:"-"`
@@ -70,6 +74,9 @@ func Load(path string) (*Config, error) {
 	return &c, nil
 }
 
+// Path is the config file's location
+func (c *Config) Path() string { return filepath.Join(c.Dir, FileName) }
+
 // Env returns the default environment
 func (c *Config) Env() string {
 	if c.DefaultEnv != "" {
@@ -78,7 +85,7 @@ func (c *Config) Env() string {
 	return DefaultEnv
 }
 
-// Files returns the env files to resolve, as absolute paths
+// Files returns the env files that carry the managed comment, as absolute paths
 func (c *Config) Files() []string {
 	files := c.EnvFiles
 	if len(files) == 0 {
@@ -95,13 +102,86 @@ func (c *Config) Files() []string {
 	return out
 }
 
-// Save writes the config to dir/.cloak.yaml
+const header = "# cloak project file: safe to commit, contains no secrets.\n" +
+	"# Values live in your local vault; `secrets` lists what this project needs.\n"
+
+// Save writes the config to dir/.cloak.yaml. When the file exists, it is
+// updated in place so comments and unknown keys survive.
 func (c *Config) Save(dir string) error {
-	data, err := yaml.Marshal(c)
-	if err != nil {
+	c.Dir = dir
+	path := filepath.Join(dir, FileName)
+
+	var doc yaml.Node
+	if data, err := os.ReadFile(path); err == nil {
+		if err := yaml.Unmarshal(data, &doc); err != nil {
+			return fmt.Errorf("invalid %s: %w", path, err)
+		}
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		doc = yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{{Kind: yaml.MappingNode, HeadComment: header}}}
+	}
+	root := doc.Content[0]
+
+	setField(root, "project", scalar(c.Project))
+	setField(root, "name", scalar(c.Name))
+	if c.DefaultEnv != "" {
+		setField(root, "default_env", scalar(c.DefaultEnv))
+	} else {
+		removeField(root, "default_env")
+	}
+	if len(c.EnvFiles) > 0 {
+		seq := &yaml.Node{Kind: yaml.SequenceNode, Style: yaml.FlowStyle}
+		for _, f := range c.EnvFiles {
+			seq.Content = append(seq.Content, scalar(f))
+		}
+		setField(root, "env_files", seq)
+	} else {
+		removeField(root, "env_files")
+	}
+	if c.Secrets != nil {
+		_, existing := getField(root, "secrets")
+		setField(root, "secrets", c.Secrets.node(existing))
+	} else {
+		removeField(root, "secrets")
+	}
+
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(&doc); err != nil {
 		return err
 	}
-	header := "# cloak project file: safe to commit, contains no secrets.\n" +
-		"# Values live in your local vault; .env files hold cloak:// references.\n"
-	return utils.WriteFileAtomic(filepath.Join(dir, FileName), append([]byte(header), data...), 0o644)
+	if err := enc.Close(); err != nil {
+		return err
+	}
+	return utils.WriteFileAtomic(path, buf.Bytes(), 0o644)
+}
+
+func scalar(v string) *yaml.Node {
+	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: v}
+}
+
+func getField(m *yaml.Node, key string) (int, *yaml.Node) {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			return i, m.Content[i+1]
+		}
+	}
+	return -1, nil
+}
+
+func setField(m *yaml.Node, key string, value *yaml.Node) {
+	if i, old := getField(m, key); i >= 0 {
+		value.LineComment, value.HeadComment, value.FootComment = old.LineComment, old.HeadComment, old.FootComment
+		m.Content[i+1] = value
+		return
+	}
+	m.Content = append(m.Content, scalar(key), value)
+	m.Content[len(m.Content)-2].Tag = ""
+}
+
+func removeField(m *yaml.Node, key string) {
+	if i, _ := getField(m, key); i >= 0 {
+		m.Content = append(m.Content[:i], m.Content[i+2:]...)
+	}
 }

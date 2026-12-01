@@ -9,6 +9,7 @@ import (
 
 	"github.com/MayR-Labs/cloak-go/internal/agent"
 	"github.com/MayR-Labs/cloak-go/internal/paths"
+	"github.com/MayR-Labs/cloak-go/internal/project"
 	"github.com/MayR-Labs/cloak-go/internal/utils"
 )
 
@@ -109,6 +110,11 @@ var statusCmd = &cobra.Command{
 		if cfg, err := findConfig(); err == nil {
 			env, _ := resolveEnv(cfg)
 			plain("Project:  %s (%s), environment %s", cfg.Name, cfg.Project, env)
+			if cfg.Secrets == nil {
+				plain("Secrets:  none declared (v0.1 project: run `cloak migrate`)")
+			} else {
+				plain("Secrets:  %d declared in %s", len(cfg.Secrets), project.FileName)
+			}
 			plain("Config:   %s", cfg.Dir)
 		} else {
 			plain("Project:  none here (run `cloak init`)")

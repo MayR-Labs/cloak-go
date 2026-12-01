@@ -13,6 +13,7 @@ import (
 
 	"github.com/MayR-Labs/cloak-go/internal/crypto"
 	"github.com/MayR-Labs/cloak-go/internal/dotenv"
+	"github.com/MayR-Labs/cloak-go/internal/project"
 	"github.com/MayR-Labs/cloak-go/internal/utils"
 	"github.com/MayR-Labs/cloak-go/internal/vault"
 )
@@ -43,14 +44,14 @@ var (
 	secureForce bool
 	secureHint  string
 	secureNote  string
-	secureKeep  bool
+	secureAll   bool
 )
 
 var exportSecureCmd = &cobra.Command{
 	Use:   "export-secure <file>",
 	Short: "Write an encrypted export (<file>.encrypted + <file>.meta) protected by its own password",
-	Long: `Encrypts the current environment's values with a password you choose (not
-your cloak password) and writes:
+	Long: `Encrypts the declared secrets for the current environment (--all: every
+value in it) with a password you choose (not your cloak password) and writes:
 
   <file>.encrypted   the encrypted .env content
   <file>.meta        JSON metadata: project, environment, key names, checksum
@@ -76,7 +77,7 @@ Set CLOAK_EXPORT_PASSWORD to skip the prompt.`,
 		if err != nil {
 			return err
 		}
-		env, err := buildEnv(newResolver(s, ctx, "export-secure "+plainPath), secureOnly)
+		env, err := buildEnv(newResolver(s, ctx, "export-secure "+plainPath), secureOnly, secureAll)
 		if err != nil {
 			return err
 		}
@@ -247,8 +248,20 @@ project. The environment comes from --env, otherwise from the export's metadata.
 		if meta != nil && meta.ProjectID != ctx.p.ID {
 			warn("this export came from project %q (%s); importing into %s", meta.ProjectName, meta.ProjectID, ctx.p.Name)
 		}
-		if err := importValues(s, ctx.p, env, values, "import_secure"); err != nil {
+		imported, err := importValues(s, ctx.p, env, values, "import_secure")
+		if err != nil {
 			return err
+		}
+		if ctx.cfg != nil && !noDeclare && len(imported) > 0 {
+			before := len(ctx.cfg.Secrets)
+			wasNil := ctx.cfg.Secrets == nil
+			declareKeys(ctx.cfg, imported)
+			if wasNil || len(ctx.cfg.Secrets) != before {
+				if err := saveConfig(ctx.cfg); err != nil {
+					return err
+				}
+				success("Declared new keys in %s", project.FileName)
+			}
 		}
 		return nil
 	},
@@ -257,10 +270,12 @@ project. The environment comes from --env, otherwise from the export's metadata.
 func init() {
 	rootCmd.AddCommand(exportSecureCmd, decryptCmd, importSecureCmd)
 	exportSecureCmd.Flags().StringSliceVar(&secureOnly, "only", nil, "export only these keys")
+	exportSecureCmd.Flags().BoolVar(&secureAll, "all", false, "every value in the environment, not just declared secrets")
 	exportSecureCmd.Flags().StringVar(&secureHint, "hint", "", "password hint stored in the .meta file")
 	exportSecureCmd.Flags().StringVar(&secureNote, "note", "", "free-text note stored in the .meta file")
 	for _, c := range []*cobra.Command{exportSecureCmd, decryptCmd} {
 		c.Flags().BoolVarP(&secureForce, "force", "f", false, "overwrite existing files")
 	}
+	importSecureCmd.Flags().BoolVar(&noDeclare, "no-declare", false, "don't add the keys to .cloak.yaml")
 	decryptCmd.Flags().StringVarP(&decryptOut, "output", "o", "", "output file, or - for stdout (default: <file>)")
 }

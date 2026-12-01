@@ -19,8 +19,11 @@ var (
 var injectCmd = &cobra.Command{
 	Use:   "inject",
 	Short: "Fill cloak:// references in a template (for tools that don't read env vars)",
-	Long: `Replaces every cloak://KEY, cloak://@project/KEY or cloak://KEY?env=name
-reference in the input with its value.`,
+	Long: `Replaces every cloak:// reference in the input with its value:
+
+  cloak://KEY                this project, current environment
+  cloak://@global/KEY        one of your global values
+  cloak://@env:staging/KEY   this project, another environment`,
 	Example: `  cloak inject -i config.tpl.yaml -o config.yaml
   cloak inject -i docker-compose.tpl.yml | docker compose -f - up`,
 	Args: cobra.NoArgs,

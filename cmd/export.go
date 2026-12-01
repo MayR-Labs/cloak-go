@@ -16,12 +16,14 @@ import (
 var (
 	exportOnly  []string
 	exportForce bool
+	exportAll   bool
 )
 
 var exportCmd = &cobra.Command{
 	Use:   "export <file>",
 	Short: "Write the environment's values to a plaintext .env file",
-	Long: `Writes the current environment's values to a .env file (0600 permissions).
+	Long: `Writes the declared secrets for the current environment to a .env file
+(0600 permissions). --all writes every value in the environment instead.
 
 This puts secrets back on disk in plaintext, which is what cloak exists to
 avoid. Prefer ` + "`cloak run`" + `; use this for tools that insist on a file, and
@@ -34,7 +36,7 @@ delete it when you're done. Use ` + "`cloak export-secure`" + ` to share values.
 		if err := checkOverwrite(file, exportForce); err != nil {
 			return err
 		}
-		env, label, err := collectEnv("export "+file, exportOnly)
+		env, label, err := collectEnv("export "+file, exportOnly, exportAll)
 		if err != nil {
 			return err
 		}
@@ -86,4 +88,5 @@ func init() {
 	rootCmd.AddCommand(exportCmd)
 	exportCmd.Flags().StringSliceVar(&exportOnly, "only", nil, "export only these keys")
 	exportCmd.Flags().BoolVarP(&exportForce, "force", "f", false, "overwrite an existing file")
+	exportCmd.Flags().BoolVar(&exportAll, "all", false, "every value in the environment, not just declared secrets")
 }

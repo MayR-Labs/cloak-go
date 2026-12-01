@@ -46,7 +46,17 @@ type Project struct {
 	Role       Role
 	KeyVersion int
 	CreatedAt  time.Time
+	Global     bool // the user's private store of global values
 }
+
+// Project kinds
+const (
+	kindProject = "project"
+	kindGlobal  = "global"
+)
+
+// GlobalEnv is the single environment global values live in
+const GlobalEnv = "global"
 
 // Member is a user with access to a project
 type Member struct {
@@ -84,6 +94,10 @@ func (s *Session) uniqueSlug(tx *sql.Tx, name string) (string, error) {
 // CreateProject creates a project owned by the session user. id is normally
 // the ULID from .cloak.yaml; pass "" to generate one.
 func (s *Session) CreateProject(id, name string) (*Project, error) {
+	return s.createProject(id, name, kindProject)
+}
+
+func (s *Session) createProject(id, name, kind string) (*Project, error) {
 	if id == "" {
 		id = ulid.New()
 	}
@@ -116,13 +130,15 @@ func (s *Session) CreateProject(id, name string) (*Project, error) {
 	if exists > 0 {
 		return nil, fmt.Errorf("project %s already exists in this vault", id)
 	}
-	slug, err := s.uniqueSlug(tx, name)
-	if err != nil {
-		return nil, err
+	slug := "~global-" + s.ID // never typed, never matches Slugify output
+	if kind == kindProject {
+		if slug, err = s.uniqueSlug(tx, name); err != nil {
+			return nil, err
+		}
 	}
 	now := store.Now()
-	if _, err := tx.Exec("INSERT INTO projects (id, name, slug, created_by, created_at, updated_at) VALUES (?,?,?,?,?,?)",
-		id, name, slug, s.ID, now, now); err != nil {
+	if _, err := tx.Exec("INSERT INTO projects (id, name, slug, created_by, created_at, updated_at, kind) VALUES (?,?,?,?,?,?,?)",
+		id, name, slug, s.ID, now, now, kind); err != nil {
 		return nil, fmt.Errorf("failed to create project: %w", err)
 	}
 	if _, err := tx.Exec("INSERT INTO project_access (project_id, user_id, role, granted_by, created_at) VALUES (?,?,?,?,?)",
@@ -136,28 +152,58 @@ func (s *Session) CreateProject(id, name string) (*Project, error) {
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	s.audit("project_create", id, "", "", name)
-	return &Project{ID: id, Name: name, Slug: slug, Role: RoleOwner, KeyVersion: 1, CreatedAt: store.ParseTime(now)}, nil
+	if kind == kindProject {
+		s.audit("project_create", id, "", "", name)
+	}
+	return &Project{ID: id, Name: name, Slug: slug, Role: RoleOwner, KeyVersion: 1, CreatedAt: store.ParseTime(now), Global: kind == kindGlobal}, nil
 }
 
-const projectSelect = `SELECT p.id, p.name, p.slug, a.role, k.key_version, p.created_at
+// Globals returns the session user's store of global values, creating it on
+// first use. Globals are per user and have a single environment (GlobalEnv).
+func (s *Session) Globals() (*Project, error) {
+	p, err := scanProject(s.v.st.DB.QueryRow(projectSelect+" AND p.kind = 'global' AND p.created_by = ?", s.ID, s.ID))
+	if err == nil {
+		return p, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	return s.createProject("", "Globals", kindGlobal)
+}
+
+// ProjectByID finds any accessible project, including the user's globals
+func (s *Session) ProjectByID(id string) (*Project, error) {
+	p, err := scanProject(s.v.st.DB.QueryRow(projectSelect+" AND p.id = ?", s.ID, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		exists, _ := s.v.ProjectExists(id)
+		if exists {
+			return nil, fmt.Errorf("%w: you have no access to project %s", ErrForbidden, id)
+		}
+		return nil, fmt.Errorf("project %s no longer exists", id)
+	}
+	return p, err
+}
+
+const projectSelect = `SELECT p.id, p.name, p.slug, a.role, k.key_version, p.created_at, p.kind
 	FROM projects p
 	JOIN project_access a ON a.project_id = p.id AND a.user_id = ?
-	JOIN project_keys k ON k.project_id = p.id AND k.user_id = a.user_id`
+	JOIN project_keys k ON k.project_id = p.id AND k.user_id = a.user_id
+	WHERE 1=1`
 
 func scanProject(sc interface{ Scan(...any) error }) (*Project, error) {
 	var p Project
-	var created string
-	if err := sc.Scan(&p.ID, &p.Name, &p.Slug, &p.Role, &p.KeyVersion, &created); err != nil {
+	var created, kind string
+	if err := sc.Scan(&p.ID, &p.Name, &p.Slug, &p.Role, &p.KeyVersion, &created, &kind); err != nil {
 		return nil, err
 	}
 	p.CreatedAt = store.ParseTime(created)
+	p.Global = kind == kindGlobal
 	return &p, nil
 }
 
 // Projects lists projects the session user can access
 func (s *Session) Projects() ([]Project, error) {
-	rows, err := s.v.st.DB.Query(projectSelect+" ORDER BY p.name, p.slug", s.ID)
+	rows, err := s.v.st.DB.Query(projectSelect+" AND p.kind = 'project' ORDER BY p.name, p.slug", s.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +229,7 @@ func (v *Vault) ProjectExists(id string) (bool, error) {
 // Project finds an accessible project by id, slug or (unique) name
 func (s *Session) Project(ref string) (*Project, error) {
 	ref = strings.TrimSpace(strings.TrimPrefix(ref, "@"))
-	for _, q := range []string{" WHERE p.id = ?", " WHERE p.slug = ?"} {
+	for _, q := range []string{" AND p.kind = 'project' AND p.id = ?", " AND p.kind = 'project' AND p.slug = ?"} {
 		p, err := scanProject(s.v.st.DB.QueryRow(projectSelect+q, s.ID, ref))
 		if err == nil {
 			return p, nil
@@ -192,7 +238,7 @@ func (s *Session) Project(ref string) (*Project, error) {
 			return nil, err
 		}
 	}
-	rows, err := s.v.st.DB.Query(projectSelect+" WHERE p.name = ? COLLATE NOCASE", s.ID, ref)
+	rows, err := s.v.st.DB.Query(projectSelect+" AND p.kind = 'project' AND p.name = ? COLLATE NOCASE", s.ID, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -403,7 +449,7 @@ func (s *Session) RotateKey(p *Project) error {
 	defer tx.Rollback()
 
 	for _, table := range []string{"env_values", "env_value_history"} {
-		rows, err := tx.Query(`SELECT t.id, e.name, t.key, t.ciphertext FROM `+table+` t
+		rows, err := tx.Query(`SELECT t.id, e.name, t.key, t.ciphertext, t.is_link FROM `+table+` t
 			JOIN environments e ON e.id = t.environment_id WHERE e.project_id = ? AND t.ciphertext IS NOT NULL`, p.ID)
 		if err != nil {
 			return err
@@ -411,11 +457,12 @@ func (s *Session) RotateKey(p *Project) error {
 		type item struct {
 			id, env, key string
 			ct           []byte
+			link         bool
 		}
 		var items []item
 		for rows.Next() {
 			var it item
-			if err := rows.Scan(&it.id, &it.env, &it.key, &it.ct); err != nil {
+			if err := rows.Scan(&it.id, &it.env, &it.key, &it.ct, &it.link); err != nil {
 				rows.Close()
 				return err
 			}
@@ -423,7 +470,7 @@ func (s *Session) RotateKey(p *Project) error {
 		}
 		rows.Close()
 		for _, it := range items {
-			ad := valueAD(p.ID, it.env, it.key)
+			ad := rowAD(p.ID, it.env, it.key, it.link)
 			pt, err := crypto.Open(oldDEK, it.ct, ad)
 			if err != nil {
 				return fmt.Errorf("cannot decrypt %s/%s during rotation: %w", it.env, it.key, err)

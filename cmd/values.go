@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/MayR-Labs/cloak-go/internal/project"
 	"github.com/MayR-Labs/cloak-go/internal/utils"
 	"github.com/MayR-Labs/cloak-go/internal/vault"
 )
@@ -64,6 +65,21 @@ doesn't land in your shell history. Piped input is read too.`,
 			return err
 		}
 		success("Saved %s in %s/%s", strings.Join(sortedKeys(values), ", "), ctx.p.Slug, ctx.env)
+		if ctx.cfg != nil && !noDeclare && ctx.cfg.Secrets != nil {
+			var added []string
+			for _, k := range sortedKeys(values) {
+				if _, ok := ctx.cfg.Secrets.Get(k); !ok {
+					ctx.cfg.Set(project.Secret{Name: k})
+					added = append(added, k)
+				}
+			}
+			if len(added) > 0 {
+				if err := saveConfig(ctx.cfg); err != nil {
+					return err
+				}
+				success("Declared %s in %s", strings.Join(added, ", "), project.FileName)
+			}
+		}
 		return nil
 	},
 }
@@ -123,11 +139,33 @@ var unsetCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		var undeclared []string
 		for _, k := range args {
 			if err := s.Unset(ctx.p, ctx.env, k); err != nil {
 				return err
 			}
 			success("Removed %s from %s/%s", k, ctx.p.Slug, ctx.env)
+			if ctx.cfg == nil || noDeclare {
+				continue
+			}
+			if sec, ok := ctx.cfg.Secrets.Get(k); ok && sec.From == "" {
+				inOther, err := keyInAnyEnv(s, ctx.p, k)
+				if err != nil {
+					return err
+				}
+				if inOther {
+					plain("%s is still set in another environment, so it stays declared", k)
+				} else {
+					ctx.cfg.Remove(k)
+					undeclared = append(undeclared, k)
+				}
+			}
+		}
+		if len(undeclared) > 0 {
+			if err := saveConfig(ctx.cfg); err != nil {
+				return err
+			}
+			success("Undeclared %s in %s", strings.Join(undeclared, ", "), project.FileName)
 		}
 		return nil
 	},
@@ -177,8 +215,14 @@ var listCmd = &cobra.Command{
 		fmt.Fprintln(w, header)
 		for _, k := range keys {
 			line := fmt.Sprintf("%s\t%s\t%s", k.Key, ago(k.UpdatedAt), k.UpdatedBy)
-			if listReveal {
+			switch {
+			case listReveal:
 				line += "\t" + strings.ReplaceAll(vals[k.Key], "\n", `\n`)
+				if k.Link != nil {
+					line += "  (→ " + k.Link.String() + ")"
+				}
+			case k.Link != nil:
+				line += "\t→ " + k.Link.String()
 			}
 			fmt.Fprintln(w, line)
 		}
@@ -213,7 +257,10 @@ var historyCmd = &cobra.Command{
 		fmt.Fprintln(w, "WHEN\tWHO\tACTION\tVALUE")
 		for _, e := range h {
 			val := ""
-			if e.Action == "set" {
+			switch {
+			case e.Link != nil:
+				val = "→ " + e.Link.String()
+			case e.Action == "set":
 				val = maskValue(e.Value)
 				if historyReveal {
 					val = strings.ReplaceAll(e.Value, "\n", `\n`)
@@ -225,12 +272,34 @@ var historyCmd = &cobra.Command{
 	},
 }
 
+// keyInAnyEnv reports whether key still has a value in any environment
+func keyInAnyEnv(s *vault.Session, p *vault.Project, key string) (bool, error) {
+	envs, err := s.Environments(p)
+	if err != nil {
+		return false, err
+	}
+	for _, env := range envs {
+		keys, err := s.Keys(p, env)
+		if err != nil {
+			return false, err
+		}
+		for _, k := range keys {
+			if k.Key == key {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
 func maskValue(v string) string {
 	return fmt.Sprintf("•••••• (%d chars)", len(v))
 }
 
 func init() {
 	rootCmd.AddCommand(setCmd, getCmd, unsetCmd, listCmd, historyCmd)
+	setCmd.Flags().BoolVar(&noDeclare, "no-declare", false, "don't add the keys to .cloak.yaml")
+	unsetCmd.Flags().BoolVar(&noDeclare, "no-declare", false, "don't remove the keys from .cloak.yaml")
 	listCmd.Flags().BoolVar(&listReveal, "reveal", false, "show values too")
 	historyCmd.Flags().BoolVar(&historyReveal, "reveal", false, "show full values")
 }

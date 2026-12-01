@@ -37,7 +37,19 @@ const (
 	inputValue
 	inputNewEnv
 	inputConfirmDelete
+	inputChooseGlobal // "use the global value or a custom one?"
 )
+
+// linkPrompt is what you type as a value to link it to another value
+const linkPrompt = "@@"
+
+// picker is a list overlay used to choose a link target
+type picker struct {
+	title  string
+	items  []string
+	cursor int
+	onPick func(i int)
+}
 
 // ANSI styling
 const (
@@ -67,6 +79,10 @@ type model struct {
 	revealed map[string]string
 	cursor   int
 
+	globals *vault.Project
+	picker  *picker
+	onSet   func(p *vault.Project, key string)
+
 	mode     inputMode
 	prompt   string
 	buffer   []rune
@@ -78,16 +94,22 @@ type model struct {
 }
 
 // Run starts the TUI. It closes itself after idle without a keypress.
-// start and env optionally open a project directly.
-func Run(s *vault.Session, start *vault.Project, env string, idle time.Duration) error {
+// start and env optionally open a project directly. onSet, if not nil, is
+// called after a value is added or linked (to declare it in .cloak.yaml).
+func Run(s *vault.Session, start *vault.Project, env string, idle time.Duration, onSet func(p *vault.Project, key string)) error {
 	fd := int(os.Stdin.Fd())
 	if !term.IsTerminal(fd) {
 		return fmt.Errorf("cloak manage needs an interactive terminal")
 	}
-	m := &model{s: s, revealed: map[string]string{}}
+	m := &model{s: s, revealed: map[string]string{}, onSet: onSet}
 	if err := m.loadProjects(); err != nil {
 		return err
 	}
+	g, err := s.Globals()
+	if err != nil {
+		return err
+	}
+	m.globals = g
 	if start != nil {
 		m.openProject(start)
 		if env != "" {
@@ -232,7 +254,7 @@ func (m *model) reloadKeys() {
 func (m *model) listLen() int {
 	switch m.screen {
 	case screenProjects:
-		return len(m.projects)
+		return len(m.projects) + 1 // Globals first
 	case screenEnvs:
 		return len(m.envs)
 	case screenKeys:
@@ -252,6 +274,10 @@ func (m *model) handle(k key) {
 		m.quitting = true
 		return
 	}
+	if m.picker != nil {
+		m.handlePicker(k)
+		return
+	}
 	if m.mode != inputNone {
 		m.handleInput(k)
 		return
@@ -260,6 +286,21 @@ func (m *model) handle(k key) {
 }
 
 func (m *model) handleInput(k key) {
+	if m.mode == inputChooseGlobal {
+		switch k.r {
+		case 'g', 'G':
+			m.mode = inputNone
+			m.link(vault.Link{ProjectID: m.globals.ID, Env: vault.GlobalEnv, Key: m.editKey})
+		case 'c', 'C':
+			m.startInput(inputValue, m.valuePrompt(), true)
+		default:
+			if k.name == "esc" {
+				m.mode = inputNone
+				m.setStatus(nil, "Cancelled")
+			}
+		}
+		return
+	}
 	if m.mode == inputConfirmDelete {
 		if k.r == 'y' || k.r == 'Y' {
 			err := m.s.Unset(m.project, m.env, m.editKey)
@@ -293,13 +334,20 @@ func (m *model) handleInput(k key) {
 				return
 			}
 			m.editKey = k
-			m.startInput(inputValue, fmt.Sprintf("Value for %s: ", k), true)
+			m.askValue()
 		case inputValue:
+			if strings.TrimSpace(val) == linkPrompt {
+				m.startLinkPicker()
+				return
+			}
 			err := m.s.SetValue(m.project, m.env, m.editKey, val)
 			if _, shown := m.revealed[m.editKey]; shown && err == nil {
 				m.revealed[m.editKey] = val
 			}
 			m.setStatus(err, "Saved "+m.editKey)
+			if err == nil && m.onSet != nil {
+				m.onSet(m.project, m.editKey)
+			}
 			m.reloadKeys()
 		case inputNewEnv:
 			env := strings.TrimSpace(val)
@@ -344,7 +392,12 @@ func (m *model) handleNav(k key) {
 			_ = m.loadProjects()
 		case screenKeys:
 			m.revealed = map[string]string{}
-			m.openProject(m.project)
+			if m.project.Global {
+				m.screen, m.cursor = screenProjects, 0
+				_ = m.loadProjects()
+			} else {
+				m.openProject(m.project)
+			}
 		case screenMembers:
 			m.openProject(m.project)
 		}
@@ -354,7 +407,12 @@ func (m *model) handleNav(k key) {
 		}
 		switch m.screen {
 		case screenProjects:
-			p := m.projects[m.cursor]
+			if m.cursor == 0 {
+				m.project = m.globals
+				m.openEnv(vault.GlobalEnv)
+				return
+			}
+			p := m.projects[m.cursor-1]
 			m.openProject(&p)
 		case screenEnvs:
 			m.openEnv(m.envs[m.cursor])
@@ -378,13 +436,130 @@ func (m *model) handleNav(k key) {
 	case m.screen == screenKeys && k.r == 'e' && n > 0:
 		if m.requireWrite("edit") {
 			m.editKey = m.keys[m.cursor].Key
-			m.startInput(inputValue, fmt.Sprintf("New value for %s: ", m.editKey), true)
+			m.askValue()
 		}
 	case m.screen == screenKeys && k.r == 'd' && n > 0:
 		if m.requireWrite("delete") {
 			m.editKey = m.keys[m.cursor].Key
 			m.mode = inputConfirmDelete
 		}
+	}
+}
+
+// valuePrompt explains how to enter a value or link one
+func (m *model) valuePrompt() string {
+	return fmt.Sprintf("Value for %s (%s to link another value): ", m.editKey, linkPrompt)
+}
+
+// askValue offers the global value when one exists with the same name,
+// otherwise asks for a value
+func (m *model) askValue() {
+	if !m.project.Global {
+		if ok, _ := m.s.Exists(m.globals, vault.GlobalEnv, m.editKey); ok {
+			m.mode = inputChooseGlobal
+			return
+		}
+	}
+	m.startInput(inputValue, m.valuePrompt(), true)
+}
+
+// startLinkPicker walks project (or Globals) -> environment -> key
+func (m *model) startLinkPicker() {
+	m.status = ""
+	projects, err := m.s.Projects()
+	if err != nil {
+		m.setStatus(err, "")
+		return
+	}
+	targets := []*vault.Project{m.globals}
+	items := []string{"🌐 Globals"}
+	for i := range projects {
+		targets = append(targets, &projects[i])
+		items = append(items, fmt.Sprintf("%s (%s)", projects[i].Name, projects[i].Slug))
+	}
+	m.picker = &picker{title: "Link " + m.editKey + " to a value in…", items: items, onPick: func(i int) {
+		tp := targets[i]
+		if tp.Global {
+			m.pickKey(tp, vault.GlobalEnv)
+			return
+		}
+		envs, err := m.s.Environments(tp)
+		if err != nil || len(envs) == 0 {
+			m.picker = nil
+			m.setStatus(fmt.Errorf("%s has no values to link to", tp.Name), "")
+			return
+		}
+		m.picker = &picker{title: tp.Name + ": environment", items: envs, onPick: func(j int) {
+			m.pickKey(tp, envs[j])
+		}}
+	}}
+}
+
+func (m *model) pickKey(tp *vault.Project, env string) {
+	keys, err := m.s.Keys(tp, env)
+	if err != nil || len(keys) == 0 {
+		m.picker = nil
+		m.setStatus(fmt.Errorf("nothing to link to in %s", env), "")
+		return
+	}
+	items := make([]string, len(keys))
+	for i, k := range keys {
+		items[i] = k.Key
+		if k.Link != nil {
+			items[i] += "  → " + k.Link.String()
+		}
+	}
+	title := tp.Name + " / " + env + ": key"
+	if tp.Global {
+		title = "Globals: key"
+	}
+	m.picker = &picker{title: title, items: items, onPick: func(i int) {
+		m.picker = nil
+		m.link(vault.Link{ProjectID: tp.ID, Env: env, Key: keys[i].Key})
+	}}
+	// Preselect a key with the same name
+	for i, k := range keys {
+		if k.Key == m.editKey {
+			m.picker.cursor = i
+		}
+	}
+}
+
+func (m *model) link(target vault.Link) {
+	err := m.s.SetLink(m.project, m.env, m.editKey, target)
+	delete(m.revealed, m.editKey)
+	if err == nil && m.onSet != nil {
+		m.onSet(m.project, m.editKey)
+	}
+	if err == nil {
+		keys, _ := m.s.Keys(m.project, m.env)
+		for _, k := range keys {
+			if k.Key == m.editKey && k.Link != nil {
+				m.setStatus(nil, fmt.Sprintf("Linked %s → %s", m.editKey, k.Link))
+			}
+		}
+	} else {
+		m.setStatus(err, "")
+	}
+	m.reloadKeys()
+}
+
+func (m *model) handlePicker(k key) {
+	p := m.picker
+	switch {
+	case k.name == "esc" || k.name == "left":
+		m.picker = nil
+		m.setStatus(nil, "Cancelled")
+	case k.name == "up" || k.r == 'k':
+		if p.cursor > 0 {
+			p.cursor--
+		}
+	case k.name == "down" || k.r == 'j':
+		if p.cursor < len(p.items)-1 {
+			p.cursor++
+		}
+	case k.name == "enter" || k.name == "right":
+		p.onPick(p.cursor)
 	}
 }
 
@@ -413,11 +588,12 @@ func (m *model) render(w *bufio.Writer) {
 
 	switch m.screen {
 	case screenProjects:
-		if len(m.projects) == 0 {
-			add(dim + "No projects yet. Run `cloak init` in a project directory." + reset)
-		}
+		add(m.row(0, fmt.Sprintf("%-28s %s%s%s", "🌐 Globals", dim, "your values shared by every project", reset)))
 		for i, p := range m.projects {
-			add(m.row(i, fmt.Sprintf("%-28s %s%s · %s%s", p.Name, dim, p.Slug, p.Role, reset)))
+			add(m.row(i+1, fmt.Sprintf("%-28s %s%s · %s%s", p.Name, dim, p.Slug, p.Role, reset)))
+		}
+		if len(m.projects) == 0 {
+			add(dim + "  No projects yet. Run `cloak init` in a project directory." + reset)
 		}
 	case screenEnvs:
 		if len(m.envs) == 0 {
@@ -439,6 +615,9 @@ func (m *model) render(w *bufio.Writer) {
 			if v, ok := m.revealed[k.Key]; ok {
 				val = yellow + strings.ReplaceAll(v, "\n", `\n`) + reset
 			}
+			if k.Link != nil {
+				val += blue + "  → " + k.Link.String() + reset
+			}
 			meta := fmt.Sprintf("%s  %s by %s%s", dim, k.UpdatedAt.Local().Format("2006-01-02 15:04"), k.UpdatedBy, reset)
 			add(m.row(i, fmt.Sprintf("%-*s  %s%s", width, k.Key, val, meta)))
 		}
@@ -450,7 +629,22 @@ func (m *model) render(w *bufio.Writer) {
 		add(dim + "Manage access with `cloak access grant|revoke` (owners)." + reset)
 	}
 
+	if p := m.picker; p != nil {
+		add("")
+		add(bold + p.title + reset)
+		for i, item := range p.items {
+			if i == p.cursor {
+				add(green + "  › " + reset + item)
+			} else {
+				add("    " + item)
+			}
+		}
+	}
+
 	switch m.mode {
+	case inputChooseGlobal:
+		add("")
+		add(bold + fmt.Sprintf("A global %s exists. Use the [g]lobal value, or enter a [c]ustom one? (esc cancels)", m.editKey) + reset)
 	case inputNewKey, inputValue, inputNewEnv:
 		text := string(m.buffer)
 		if m.hidden {
@@ -487,11 +681,15 @@ func (m *model) row(i int, text string) string {
 
 func (m *model) crumbs() string {
 	parts := []string{m.s.Username}
-	if m.screen != screenProjects && m.project != nil {
+	switch {
+	case m.screen == screenProjects || m.project == nil:
+	case m.project.Global:
+		parts = append(parts, "🌐 Globals")
+	default:
 		parts = append(parts, m.project.Name)
-	}
-	if m.screen == screenKeys {
-		parts = append(parts, m.env)
+		if m.screen == screenKeys {
+			parts = append(parts, m.env)
+		}
 	}
 	if m.screen == screenMembers {
 		parts = append(parts, "members")
@@ -500,12 +698,18 @@ func (m *model) crumbs() string {
 }
 
 func (m *model) help() string {
-	if m.mode == inputNewKey || m.mode == inputValue || m.mode == inputNewEnv {
+	if m.picker != nil {
+		return "↑/↓ move · enter choose · esc cancel"
+	}
+	if m.mode == inputValue {
+		return "enter save · " + linkPrompt + " links another project's value or a global · esc cancel"
+	}
+	if m.mode == inputNewKey || m.mode == inputNewEnv {
 		return "enter save · esc cancel"
 	}
 	switch m.screen {
 	case screenProjects:
-		return "↑/↓ move · enter open · q quit"
+		return "↑/↓ move · enter open (🌐 Globals: values every project can use) · q quit"
 	case screenEnvs:
 		return "↑/↓ move · enter open · n new environment · m members · esc back · q quit"
 	case screenKeys:

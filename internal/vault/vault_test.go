@@ -177,3 +177,100 @@ func TestChangePassword(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestGlobalsAndLinks(t *testing.T) {
+	v := newVault(t)
+	alice, _ := v.CreateFirstAdmin("alice", "correct horse")
+	g, err := alice.Globals()
+	if err != nil || !g.Global {
+		t.Fatalf("Globals: %+v %v", g, err)
+	}
+	if again, _ := alice.Globals(); again.ID != g.ID {
+		t.Fatal("Globals must return the same store")
+	}
+	if err := alice.SetValue(g, GlobalEnv, "GITHUB_TOKEN", "ghp_1"); err != nil {
+		t.Fatal(err)
+	}
+	if ps, _ := alice.Projects(); len(ps) != 0 {
+		t.Fatalf("globals must not be listed as a project: %+v", ps)
+	}
+
+	api, _ := alice.CreateProject("", "api")
+	web, _ := alice.CreateProject("", "web")
+	if err := alice.SetValue(api, "dev", "DB_URL", "postgres://a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := alice.SetLink(web, "dev", "GITHUB_TOKEN", Link{ProjectID: g.ID, Env: GlobalEnv, Key: "GITHUB_TOKEN"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := alice.SetLink(web, "dev", "DATABASE_URL", Link{ProjectID: api.ID, Env: "dev", Key: "DB_URL"}); err != nil {
+		t.Fatal(err)
+	}
+	vals, err := alice.Values(web, "dev", nil, "")
+	if err != nil || vals["GITHUB_TOKEN"] != "ghp_1" || vals["DATABASE_URL"] != "postgres://a" {
+		t.Fatalf("linked values = %v, %v", vals, err)
+	}
+	// Changing the source changes it everywhere
+	_ = alice.SetValue(api, "dev", "DB_URL", "postgres://b")
+	if got, _ := alice.GetValue(web, "dev", "DATABASE_URL", ""); got != "postgres://b" {
+		t.Fatalf("after source change = %q", got)
+	}
+	keys, _ := alice.Keys(web, "dev")
+	if len(keys) != 2 || keys[0].Link == nil || keys[0].Link.String() != "api/dev/DB_URL" || keys[1].Link.String() != "globals/GITHUB_TOKEN" {
+		t.Fatalf("Keys = %+v", keys)
+	}
+
+	// Broken targets, self links and cycles are refused
+	if err := alice.SetLink(web, "dev", "X", Link{ProjectID: api.ID, Env: "dev", Key: "NOPE"}); err == nil {
+		t.Error("link to a missing key must fail")
+	}
+	if err := alice.SetLink(api, "dev", "LOOP", Link{ProjectID: api.ID, Env: "dev", Key: "LOOP"}); err == nil {
+		t.Error("self link must fail")
+	}
+	_ = alice.SetLink(api, "dev", "A", Link{ProjectID: web.ID, Env: "dev", Key: "DATABASE_URL"})
+	if err := alice.SetLink(web, "dev", "DATABASE_URL", Link{ProjectID: api.ID, Env: "dev", Key: "A"}); err == nil {
+		t.Error("cycle must fail")
+	}
+
+	// Rotation re-encrypts links too
+	if err := alice.RotateKey(web); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := alice.GetValue(web, "dev", "GITHUB_TOKEN", ""); err != nil || got != "ghp_1" {
+		t.Fatalf("after rotation: %q %v", got, err)
+	}
+	// Flipping is_link is detected
+	if _, err := v.st.DB.Exec(`UPDATE env_values SET is_link = 0 WHERE key = 'GITHUB_TOKEN'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := alice.GetValue(web, "dev", "GITHUB_TOKEN", ""); err == nil {
+		t.Error("flipped is_link must fail to decrypt")
+	}
+	_, _ = v.st.DB.Exec(`UPDATE env_values SET is_link = 1 WHERE key = 'GITHUB_TOKEN'`)
+
+	// A deleted source breaks the link with a clear error
+	_ = alice.DeleteProject(api)
+	if _, err := alice.GetValue(web, "dev", "DATABASE_URL", ""); err == nil {
+		t.Error("link to a deleted project must fail")
+	}
+
+	// Globals are per user; removing a user removes theirs
+	if _, err := alice.AddUser("bob", "bob-password", false); err != nil {
+		t.Fatal(err)
+	}
+	bob, _ := v.Authenticate("bob", "bob-password")
+	bg, _ := bob.Globals()
+	if bg.ID == g.ID {
+		t.Fatal("bob must not share alice's globals")
+	}
+	if _, err := bob.ProjectByID(g.ID); err == nil {
+		t.Fatal("bob can read alice's globals")
+	}
+	bp, _ := bob.CreateProject("", "bobs")
+	if err := bob.Grant(bp, "alice", RoleOwner); err != nil {
+		t.Fatal(err)
+	}
+	if err := alice.RemoveUser("bob"); err != nil {
+		t.Fatalf("RemoveUser (created a project): %v", err)
+	}
+}

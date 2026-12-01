@@ -34,7 +34,7 @@ go vet ./...
 KEEP=1 ./scripts/smoke.sh  # ...and keep the sandbox to poke at
 ```
 
-`scripts/smoke.sh` builds the binary and checks setup, init, import, run, mask, set/get/unset, export, export-secure/decrypt/import-secure, inject, wrong passwords, roles, revoke, scan and the pre-commit hook. It uses `CLOAK_USERNAME`/`CLOAK_PASSWORD`, so it never prompts.
+`scripts/smoke.sh` builds the binary and checks setup, init, import (managed comment and declarations), declared-only run, globals/other-environment/optional secrets, check, mask, set/get/unset, export, export-secure/decrypt/import-secure, inject, wrong passwords, roles, revoke, scan, the pre-commit hook and migrating a v0.1 project (including a cross-project reference becoming a linked value). The `manage` TUI (`@@` links, use global or custom) needs a real terminal; try it by hand. It uses `CLOAK_USERNAME`/`CLOAK_PASSWORD`, so it never prompts.
 
 ## Try it by hand
 
@@ -46,7 +46,7 @@ cloak setup                                   # pick a username and password
 mkdir -p /tmp/demo && cd /tmp/demo
 printf 'API_KEY=sk_test_123\nDATABASE_URL=postgres://u:p@localhost/db\n' > .env
 cloak init
-cloak import .env && cat .env                 # now holds cloak:// references
+cloak import .env && cat .env .cloak.yaml     # pick keys; they move to .cloak.yaml
 cloak run -- sh -c 'echo $API_KEY'            # prompts once, then cached
 cloak manage                                  # terminal UI
 ```

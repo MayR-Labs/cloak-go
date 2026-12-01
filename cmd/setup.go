@@ -137,7 +137,7 @@ is created in your local vault with the same id so you can add your values.`,
 		if err != nil {
 			return err
 		}
-		cfg := &project.Config{Project: p.ID, Name: p.Name, DefaultEnv: env, EnvFiles: initEnvFiles}
+		cfg := &project.Config{Project: p.ID, Name: p.Name, DefaultEnv: env, EnvFiles: initEnvFiles, Secrets: project.Secrets{}}
 		if err := cfg.Save(wd); err != nil {
 			return err
 		}
@@ -175,7 +175,7 @@ var linkCmd = &cobra.Command{
 		if env == "" {
 			env = project.DefaultEnv
 		}
-		cfg := &project.Config{Project: p.ID, Name: p.Name, DefaultEnv: env, EnvFiles: initEnvFiles}
+		cfg := &project.Config{Project: p.ID, Name: p.Name, DefaultEnv: env, EnvFiles: initEnvFiles, Secrets: project.Secrets{}}
 		if err := cfg.Save(wd); err != nil {
 			return err
 		}
@@ -210,7 +210,7 @@ func init() {
 	rootCmd.AddCommand(setupCmd, initCmd, linkCmd)
 	initCmd.Flags().StringVar(&initName, "name", "", "project name (default: directory name)")
 	for _, c := range []*cobra.Command{initCmd, linkCmd} {
-		c.Flags().StringSliceVar(&initEnvFiles, "env-file", nil, "env files holding cloak:// references (default .env)")
+		c.Flags().StringSliceVar(&initEnvFiles, "env-file", nil, "env files that get the managed secrets comment (default .env)")
 		c.Flags().StringVar(&initDefault, "default-env", "", "default environment (default dev)")
 	}
 }
