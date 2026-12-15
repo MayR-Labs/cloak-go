@@ -3,10 +3,10 @@ module github.com/MayR-Labs/cloak-go
 go 1.26.0
 
 require (
-	github.com/spf13/cobra v1.10.1
-	golang.org/x/crypto v0.59.0
-	golang.org/x/sys v0.50.0
-	golang.org/x/term v0.48.0
+	github.com/spf13/cobra v1.10.2
+	golang.org/x/crypto v0.61.0
+	golang.org/x/sys v0.51.0
+	golang.org/x/term v0.49.0
 	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/sqlite v1.64.0
 )
