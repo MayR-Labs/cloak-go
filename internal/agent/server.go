@@ -26,10 +26,19 @@ type session struct {
 	expiresAt time.Time
 }
 
-// Server holds unlocks keyed by the caller's terminal device
+// termKey identifies a terminal session: the tty device plus the session
+// ID of the shell running in it. Device numbers are reused as soon as a
+// terminal closes, so the tty alone would hand an unlock to the next
+// terminal that happens to get the same device.
+type termKey struct {
+	tty uint64
+	sid int
+}
+
+// Server holds unlocks keyed by the caller's terminal session
 type Server struct {
 	mu        sync.Mutex
-	sessions  map[uint64]*session
+	sessions  map[termKey]*session
 	lastBusy  time.Time
 	listener  net.Listener
 	stopOnce  sync.Once
@@ -52,7 +61,7 @@ func Serve(socket string) error {
 		return fmt.Errorf("failed to listen on %s: %w", socket, err)
 	}
 	_ = os.Chmod(socket, 0o600)
-	s := &Server{sessions: map[uint64]*session{}, lastBusy: time.Now(), listener: l, stoppedCh: make(chan struct{})}
+	s := &Server{sessions: map[termKey]*session{}, lastBusy: time.Now(), listener: l, stoppedCh: make(chan struct{})}
 	log.Printf("cloak agent started (pid %d)", os.Getpid())
 
 	go s.sweep()
@@ -175,18 +184,18 @@ func (s *Server) handle(conn *net.UnixConn) {
 		if ttl > MaxTTL {
 			ttl = MaxTTL
 		}
-		if old := s.sessions[peer.tty]; old != nil {
+		if old := s.sessions[peer.key()]; old != nil {
 			crypto.Zero(old.priv)
 		}
 		sess := &session{userID: req.UserID, username: req.Username,
 			priv: append([]byte(nil), req.PrivateKey...), expiresAt: time.Now().Add(ttl)}
-		s.sessions[peer.tty] = sess
-		log.Printf("unlocked %s for tty %#x until %s", sess.username, peer.tty, sess.expiresAt.Format(time.Kitchen))
+		s.sessions[peer.key()] = sess
+		log.Printf("unlocked %s for tty %#x session %d until %s", sess.username, peer.tty, peer.sid, sess.expiresAt.Format(time.Kitchen))
 		base.OK, base.Username, base.ExpiresAt, base.Sessions = true, sess.username, sess.expiresAt, len(s.sessions)
 		reply(base)
 	case "lock":
 		for k, sess := range s.sessions {
-			if req.All || (peer.hasTTY && k == peer.tty) {
+			if req.All || (peer.hasTTY && k == peer.key()) {
 				crypto.Zero(sess.priv)
 				delete(s.sessions, k)
 			}
@@ -208,13 +217,13 @@ func (s *Server) live(p peer) *session {
 	if !p.hasTTY {
 		return nil
 	}
-	sess := s.sessions[p.tty]
+	sess := s.sessions[p.key()]
 	if sess == nil {
 		return nil
 	}
 	if time.Now().After(sess.expiresAt) {
 		crypto.Zero(sess.priv)
-		delete(s.sessions, p.tty)
+		delete(s.sessions, p.key())
 		return nil
 	}
 	return sess
@@ -223,8 +232,11 @@ func (s *Server) live(p peer) *session {
 type peer struct {
 	uid    int
 	tty    uint64
+	sid    int // session ID of the caller (its terminal's shell session)
 	hasTTY bool
 }
+
+func (p peer) key() termKey { return termKey{tty: p.tty, sid: p.sid} }
 
 // checkServer verifies the agent at the other end runs as this user
 func checkServer(conn net.Conn) error {

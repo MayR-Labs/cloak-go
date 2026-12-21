@@ -38,6 +38,9 @@ func peerOf(conn *net.UnixConn) (peer, error) {
 	// NODEV (-1) means no controlling terminal
 	if kp.Eproc.Tdev != -1 {
 		p.tty, p.hasTTY = uint64(uint32(kp.Eproc.Tdev)), true
+		if p.sid, err = unix.Getsid(pid); err != nil {
+			return peer{}, fmt.Errorf("process %d session: %w", pid, err)
+		}
 	}
 	return p, nil
 }

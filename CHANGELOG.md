@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Security
+- **A new terminal can no longer inherit a closed terminal's unlock.** The agent recognised terminals by device number, which the system reuses once a terminal closes, so a terminal opened within the unlock time could read secrets without the password. Unlocks are now tied to the terminal's session as well. After updating, run `cloak agent stop` once so the old agent isn't left running.
+
 ### Added
 - Install with Homebrew, Scoop or winget. See the README for the commands.
 - `go install github.com/MayR-Labs/cloak-go/cmd/cloak@latest`, which installs the binary as `cloak`.

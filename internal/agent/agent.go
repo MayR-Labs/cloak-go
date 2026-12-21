@@ -4,8 +4,8 @@
 //
 // Unlocks are bound to the terminal they were made in. The agent looks up the
 // connecting process (via the socket's peer credentials) and only serves a
-// cached key to processes whose controlling terminal is the one the password
-// was typed in. Processes with no terminal, such as most AI coding agents,
+// cached key to processes in the terminal session the password was typed in:
+// same controlling terminal, same shell session. Processes with no terminal, such as most AI coding agents,
 // background jobs and editor integrations, always get "locked" and must
 // prompt, which needs a human at a keyboard.
 package agent

@@ -45,3 +45,22 @@ func TestAgentRefusesProcessesWithoutTerminal(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A terminal's device number is reused once it closes. A new shell on the same
+// device has another session ID and must not get the old terminal's unlock
+func TestUnlockStaysWithItsSession(t *testing.T) {
+	first := peer{uid: 501, tty: 0x10000001, sid: 100, hasTTY: true}
+	reused := peer{uid: 501, tty: 0x10000001, sid: 200, hasTTY: true}
+	s := &Server{sessions: map[termKey]*session{
+		first.key(): {username: "alice", priv: []byte("key"), expiresAt: time.Now().Add(time.Minute)},
+	}}
+	if s.live(first) == nil {
+		t.Fatal("the terminal that unlocked should have its session")
+	}
+	if s.live(reused) != nil {
+		t.Fatal("a new session on a reused terminal device got the old unlock")
+	}
+	if s.live(peer{uid: 501, sid: 100}) != nil {
+		t.Fatal("a process without a terminal got an unlock")
+	}
+}

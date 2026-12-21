@@ -38,7 +38,7 @@ Commands that read secrets need your private key. Typing a password every time i
 
 What makes it different from `ssh-agent`:
 
-1. **Unlocks are bound to a terminal.** For every connection the agent asks the kernel who is calling (`LOCAL_PEERPID` + `kern.proc.pid` on macOS, `SO_PEERCRED` + `/proc/<pid>/stat` on Linux) and reads that process's controlling terminal. An unlock made in terminal A is served only to processes in terminal A.
+1. **Unlocks are bound to a terminal.** For every connection the agent asks the kernel who is calling (`LOCAL_PEERPID` + `kern.proc.pid` on macOS, `SO_PEERCRED` + `/proc/<pid>/stat` on Linux) and reads that process's controlling terminal and session ID. An unlock made in terminal A is served only to processes in terminal A. The session ID matters because the system reuses a terminal's device number once it closes, so the number alone could hand an unlock to the next terminal opened.
 2. **Processes without a terminal never get a key.** AI coding agents, editor integrations, cron jobs and background services usually have no controlling terminal, so they always see "locked" and can't prompt either. To use cloak from them, a human has to supply a password.
 3. Both sides check the other is the same OS user. The socket lives in the `0700` cloak directory with `0600` permissions.
 4. The agent wipes keys when they expire and exits on its own after two idle minutes with nothing unlocked. `cloak lock --all` wipes every unlock immediately.
