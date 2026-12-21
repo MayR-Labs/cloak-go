@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.0
 
 ### Security
 - **A new terminal can no longer inherit a closed terminal's unlock.** The agent recognised terminals by device number, which the system reuses once a terminal closes, so a terminal opened within the unlock time could read secrets without the password. Unlocks are now tied to the terminal's session as well. After updating, run `cloak agent stop` once so the old agent isn't left running.
