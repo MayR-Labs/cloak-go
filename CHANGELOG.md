@@ -1,6 +1,16 @@
 # Changelog
 
-## v0.2.0 (unreleased)
+## Unreleased
+
+### Added
+- Install with Homebrew, Scoop or winget. See the README for the commands.
+- `go install github.com/MayR-Labs/cloak-go/cmd/cloak@latest`, which installs the binary as `cloak`.
+- Windows ARM64 binaries, and an archive for every platform with the licence, README and changelog.
+
+### Changed
+- Binaries built with `go install` report the version they were built from in `cloak --version`.
+
+## v0.2.0
 
 ### Changed
 - **Secrets are declared in `.cloak.yaml`** (a `secrets:` map) instead of `cloak://` lines in `.env`. `.env` keeps its non-secret settings, and a sorted `# Cloak Managed Secrets` comment at its top lists what cloak manages.
@@ -25,7 +35,7 @@
 ### Upgrading
 Run `cloak migrate` in each v0.1 project. Until then, `cloak run` stops with a message pointing to it.
 
-## v0.1.0 (unreleased)
+## v0.1.0
 
 First release.
 

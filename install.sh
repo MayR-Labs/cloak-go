@@ -3,6 +3,11 @@
 # Cloak Installation Script
 # This script installs the latest version of the Cloak CLI
 # Usage: curl -sSL https://raw.githubusercontent.com/MayR-Labs/cloak-go/main/install.sh | bash
+#
+# Shared by every MayR Labs Go tool. Other ways to install:
+#   macOS, Linux: brew install mayr-labs/tap/cloak
+#   Windows:      scoop install mayr-labs/cloak  or  winget install MayRLabs.Cloak
+#   With Go:      go install github.com/MayR-Labs/cloak-go/cmd/cloak@latest
 
 set -e
 
@@ -125,9 +130,9 @@ install_binary() {
     fi
     EXPECTED=$(awk -v f="${BINARY_FILE}" '$2 == f || $2 == "*"f { print $1 }' "${TMP_DIR}/checksums.txt")
     if command -v sha256sum >/dev/null 2>&1; then
-        ACTUAL=$(sha256sum "${TMP_FILE}" | awk '{print $1}')
+        ACTUAL=$(sha256sum < "${TMP_FILE}" | awk '{print $1}')
     else
-        ACTUAL=$(shasum -a 256 "${TMP_FILE}" | awk '{print $1}')
+        ACTUAL=$(shasum -a 256 < "${TMP_FILE}" | awk '{print $1}')
     fi
     if [ -z "${EXPECTED}" ] || [ "${EXPECTED}" != "${ACTUAL}" ]; then
         echo -e "${RED}Error: Checksum verification failed for ${BINARY_FILE}${NC}"
@@ -175,10 +180,10 @@ verify_installation() {
         echo "Version: ${VERSION_OUTPUT}"
         echo ""
         echo "Usage:"
-        echo "  cloak setup           # Create your vault (once per machine)"
-        echo "  cloak init            # Link a project directory"
-        echo "  cloak run -- npm run dev"
-        echo "  cloak --help          # Show help"
+        echo "  cloak setup               # Create your vault (once per machine)"
+        echo "  cloak init                # Link a project directory"
+        echo "  cloak run -- npm run dev  # Run your app with its secrets"
+        echo "  cloak --help              # Show help"
         echo ""
         echo -e "For more information, visit: ${BLUE}https://github.com/${REPO}${NC}"
     else

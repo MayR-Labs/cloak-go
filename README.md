@@ -93,6 +93,23 @@ The first command that needs secrets asks for your username and password, then r
 
 ## 🔧 Installation
 
+### Package managers
+
+| With | Run |
+|---|---|
+| **Homebrew** (macOS, Linux) | `brew install mayr-labs/tap/cloak` |
+| **winget** (Windows) | `winget install MayRLabs.Cloak` |
+| **Go** 1.26+ | `go install github.com/MayR-Labs/cloak-go/cmd/cloak@latest` |
+
+With **Scoop** (Windows):
+
+```powershell
+scoop bucket add mayr-labs https://github.com/MayR-Labs/scoop-bucket
+scoop install cloak
+```
+
+### Install script (Linux, macOS)
+
 ```bash
 curl -sSL https://raw.githubusercontent.com/MayR-Labs/cloak-go/main/install.sh | bash
 ```
@@ -103,17 +120,25 @@ The script detects your OS and CPU, downloads the latest release, verifies its S
 curl -sSL https://raw.githubusercontent.com/MayR-Labs/cloak-go/main/install.sh | INSTALL_DIR="$HOME/.local/bin" bash
 ```
 
-On Windows, download `cloak-windows-amd64.exe` from the releases page. You can also download a binary from [Releases](https://github.com/MayR-Labs/cloak-go/releases) and verify its build provenance:
+### Download a binary
+
+Every [release](https://github.com/MayR-Labs/cloak-go/releases) has binaries for Linux, macOS and Windows, on x64 and ARM64. Check a download's build provenance with the GitHub CLI:
 
 ```bash
 gh attestation verify cloak-darwin-arm64 --repo MayR-Labs/cloak-go
 ```
 
-Or build from source (Go 1.26+):
+### Build from source
 
 ```bash
 git clone https://github.com/MayR-Labs/cloak-go && cd cloak-go
-go build -o cloak . && sudo mv cloak /usr/local/bin/
+go build -o cloak ./cmd/cloak && sudo mv cloak /usr/local/bin/
+```
+
+### Verify the installation
+
+```bash
+cloak --version
 ```
 
 ---

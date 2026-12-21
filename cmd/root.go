@@ -11,8 +11,9 @@ import (
 )
 
 var (
-	// Version is set at build time with -ldflags "-X .../cmd.Version=vX.Y.Z"
-	Version = "0.2.0-dev"
+	// Version is set at build time with -ldflags "-X .../cmd.Version=vX.Y.Z";
+	// see useModuleVersion for `go install` builds.
+	Version = "dev"
 
 	// Global flags
 	nonInteractive bool
@@ -52,6 +53,8 @@ func (e *exitError) Error() string { return fmt.Sprintf("exit status %d", e.code
 
 // Execute runs the root command
 func Execute() {
+	useModuleVersion()
+	rootCmd.Version = Version
 	if err := rootCmd.Execute(); err != nil {
 		var ee *exitError
 		if errors.As(err, &ee) {
