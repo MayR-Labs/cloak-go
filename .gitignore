@@ -33,3 +33,6 @@ Thumbs.db
 .env.local
 .env.*.local
 *.decrypted
+
+# MayR Labs session logs, kept on this computer only
+.mlabs/
