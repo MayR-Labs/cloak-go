@@ -85,8 +85,9 @@ Pushing a tag that starts with `v` runs `.github/workflows/release.yml`. It:
 
 1. Runs the tests.
 2. Takes the version's section of `CHANGELOG.md` as the release notes.
-3. Runs GoReleaser (`.goreleaser.yaml`), which builds the binaries with `cmd.Version` set to the tag, writes `checksums.txt`, publishes the GitHub release and updates Homebrew, Scoop and winget. A package manager is skipped when its secret (`PACKAGE_REPOS_TOKEN`, `WINGET_TOKEN`) isn't set.
+3. Runs GoReleaser (`.goreleaser.yaml`), which builds the binaries with `cmd.Version` set to the tag, writes `checksums.txt`, publishes the GitHub release, updates Homebrew and Scoop, and puts the winget manifests on our fork of winget-pkgs. A package manager is skipped when its secret (`PACKAGE_REPOS_TOKEN`, `WINGET_TOKEN`) isn't set.
 4. Signs build provenance (`gh attestation verify ...`).
+5. Opens the pull request to winget. Microsoft allows 16 open ones per person, so it can be refused: the release is still fine, and the run shows a warning. When there is room, run the workflow by hand with the tag to offer it again.
 
 Steps:
 
